@@ -2,7 +2,7 @@
 // Only the Supabase edge function amatu-translate calls this Worker (it checks the portal sign-in and adds x-key):
 // the page can't reach *.workers.dev itself because some Indonesian ISPs hijack that domain's DNS.
 //   POST /tr  {text, sl, tl, sn, tn, draft?, ctx?: [{n, x}]}   → {text, m} | {error}
-//   POST /stt {audio: base64 WAV, lang?, prompt?, fast?}        → {text, lang, p, dur} | {error}
+//   POST /stt {audio: base64 WAV, lang?, prompt?, fast?}        → {text, lang, p, dur, via} | {error}
 //        fast: live speech, see fastest()
 // Errors: kuota (free daily allocation used up), sibuk (no capacity), lambat (timeout), ai, data, auth.
 
@@ -122,6 +122,54 @@ async function fastest(f) {
   } finally { won = true; }
 }
 
+// Groq (optional, secret GROQ_KEY): the same Whisper model without Cloudflare's queue. Live speech only; without a key,
+// at its limit (documented base limit 2026-12-16: 10 requests a minute, 100 a day) or when it is slow, the calls above
+// take over by themselves. It names the language ("Indonesian") and gives no probability, so p is estimated from the
+// text's own confidence.
+const NAMES = 'english:en chinese:zh mandarin:zh german:de spanish:es castilian:es russian:ru korean:ko french:fr japanese:ja portuguese:pt turkish:tr polish:pl catalan:ca valencian:ca dutch:nl flemish:nl arabic:ar swedish:sv italian:it indonesian:id hindi:hi finnish:fi vietnamese:vi hebrew:he ukrainian:uk greek:el malay:ms czech:cs romanian:ro moldovan:ro danish:da hungarian:hu tamil:ta norwegian:no thai:th urdu:ur croatian:hr bulgarian:bg lithuanian:lt latin:la maori:mi malayalam:ml welsh:cy slovak:sk telugu:te persian:fa latvian:lv bengali:bn serbian:sr azerbaijani:az slovenian:sl kannada:kn estonian:et macedonian:mk breton:br basque:eu icelandic:is armenian:hy nepali:ne mongolian:mn bosnian:bs kazakh:kk albanian:sq swahili:sw galician:gl marathi:mr punjabi:pa sinhala:si khmer:km shona:sn yoruba:yo somali:so afrikaans:af occitan:oc georgian:ka belarusian:be tajik:tg sindhi:sd gujarati:gu amharic:am yiddish:yi lao:lo uzbek:uz faroese:fo haitian_creole:ht haitian:ht pashto:ps turkmen:tk nynorsk:nn maltese:mt sanskrit:sa luxembourgish:lb myanmar:my burmese:my tibetan:bo tagalog:tl malagasy:mg assamese:as tatar:tt hawaiian:haw lingala:ln hausa:ha bashkir:ba javanese:jw sundanese:su cantonese:yue';
+const CODE = new Map(NAMES.split(' ').map((x) => x.split(':')));
+let groqOff = 0;
+const groqOn = (env) => !!env.GROQ_KEY && Date.now() > groqOff;
+async function groq(env, inp) {
+  const f = new FormData();
+  f.append('file', new Blob([Uint8Array.from(atob(inp.audio), (c) => c.charCodeAt(0))], { type: 'audio/wav' }), 'a.wav');
+  f.append('model', 'whisper-large-v3-turbo');
+  f.append('response_format', 'verbose_json');
+  f.append('temperature', '0');
+  if (inp.language) f.append('language', inp.language);
+  if (inp.initial_prompt) f.append('prompt', inp.initial_prompt);
+  const r = await fetch((env.GROQ_URL || 'https://api.groq.com') + '/openai/v1/audio/transcriptions', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + env.GROQ_KEY }, body: f, signal: AbortSignal.timeout(8000),
+  });
+  if (!r.ok) {
+    // limit reached: leave it alone until it says so; a refused key: look again in 10 minutes
+    if (r.status === 429) groqOff = Date.now() + Math.min(3600, Math.max(2, Number(r.headers.get('retry-after')) || 30)) * 1000;
+    else if (r.status === 401 || r.status === 403) groqOff = Date.now() + 600e3;
+    console.log('groq ' + r.status);
+    throw new Error('groq ' + r.status);
+  }
+  const j = await r.json(), segs = Array.isArray(j.segments) ? j.segments : [];
+  const name = String(j.language || '').toLowerCase().replace(/ /g, '_');
+  let d = 0, lp = 0;
+  for (const s of segs) { const w = Math.max(0.1, s.end - s.start || 0); d += w; lp += w * (Number(s.avg_logprob) || 0); }
+  return {
+    via: 'groq', text: j.text, segments: segs.length ? segs : null,
+    transcription_info: { language: CODE.get(name) || (/^[a-z]{2,3}$/.test(name) ? name : ''), language_probability: d ? Math.min(1, 1.25 * Math.exp(lp / d)) : 0, duration: j.duration },
+  };
+}
+// Groq first; Cloudflare joins as soon as Groq fails, or after 1.2 s without an answer
+function live(env, inp, ask) {
+  if (!groqOn(env)) return fastest(ask);
+  return new Promise((ok, no) => {
+    let left = 2, cf = false, won = false;
+    const win = (r) => { won = true; ok(r); };
+    const lose = (e) => { if (!--left) no(e); };
+    const help = () => { if (cf || won) return; cf = true; clearTimeout(t); fastest(ask).then(win, lose); };
+    const t = setTimeout(help, 1200);
+    groq(env, inp).then(win, (e) => { lose(e); help(); });
+  });
+}
+
 async function stt(env, b) {
   const audio = String(b.audio || '');
   if (audio.length < 2000 || audio.length > 4.2e6) return { error: 'data' };
@@ -130,7 +178,7 @@ async function stt(env, b) {
   if (b.prompt) inp.initial_prompt = clip(b.prompt, 300);
   let r;
   const ask = () => env.AI.run(WHISPER, inp);
-  try { r = await race(b.fast ? fastest(ask) : ask(), 30000); } catch (e) { return { error: why(e) }; }
+  try { r = await race(b.fast ? live(env, inp, ask) : ask(), 30000); } catch (e) { return { error: why(e) }; }
   const info = (r && r.transcription_info) || {};
   const segs = Array.isArray(r && r.segments) ? r.segments : null;
   let text = segs
@@ -138,7 +186,7 @@ async function stt(env, b) {
     : String((r && r.text) || '');
   text = text.replace(/\s+/g, ' ').trim();
   if (HALLU.test(text)) text = '';
-  return { text, lang: info.language || '', p: Math.round((info.language_probability || 0) * 1000) / 1000, dur: info.duration || 0 };
+  return { text, lang: info.language || '', p: Math.round((info.language_probability || 0) * 1000) / 1000, dur: info.duration || 0, via: (r && r.via) || 'cf' };
 }
 
 export default {

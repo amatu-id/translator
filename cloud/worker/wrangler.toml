@@ -12,3 +12,5 @@ enabled = true
 
 # secret KEY (shared with the Supabase edge function amatu-translate as AMATU_AI_KEY):
 #   npx wrangler@4 secret put KEY
+# secret GROQ_KEY (optional): faster speech recognition for live translation; without it Workers AI does everything
+#   npx wrangler@4 secret put GROQ_KEY

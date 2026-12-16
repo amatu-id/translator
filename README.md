@@ -30,3 +30,5 @@ cd cloud && supabase functions deploy amatu-translate --project-ref ieyqxmzztoxg
 ```
 
 Rahasia: Worker `KEY` = Supabase `AMATU_AI_KEY` (+ `AMATU_AI_URL`). Kalau hilang, buat yang baru dan pasang di keduanya.
+Opsional: Worker `GROQ_KEY` (console.groq.com) mempercepat pengenalan suara live; tanpa kunci, saat batasnya habis, atau
+saat lambat, Whisper di Cloudflare mengambil alih sendiri.

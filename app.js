@@ -945,7 +945,7 @@
     // an uncertain scrap in the other language ("oke", "ya", two voices at once) follows the dominant speaker
     const d = g.sure ? '' : mainSide(t);
     if (d && d !== g.s) { g.x = ''; await as(d); if (!g.x) g.x = text; }
-    log(`seg ${g.s} ${r.lang} ${p} v${g.v} ${now() - t0}ms`);
+    log(`seg ${g.s} ${r.lang} ${p} v${g.v} ${now() - t0}ms ${r.via || ''}`);
   }
   async function pickSide(wl, text, A, B, t) {
     if (wl && wl === A.w) return 'a';
