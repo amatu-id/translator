@@ -2,7 +2,8 @@
 // Only the Supabase edge function amatu-translate calls this Worker (it checks the portal sign-in and adds x-key):
 // the page can't reach *.workers.dev itself because some Indonesian ISPs hijack that domain's DNS.
 //   POST /tr  {text, sl, tl, sn, tn, draft?, ctx?: [{n, x}]}   → {text, m} | {error}
-//   POST /stt {audio: base64 WAV, lang?, prompt?}               → {text, lang, p, dur} | {error}
+//   POST /stt {audio: base64 WAV, lang?, prompt?, fast?}        → {text, lang, p, dur} | {error}
+//        fast: live speech, see fastest()
 // Errors: kuota (free daily allocation used up), sibuk (no capacity), lambat (timeout), ai, data, auth.
 
 const GEMMA = '@cf/google/gemma-4-26b-a4b-it';
@@ -108,6 +109,19 @@ async function translate(env, b) {
 // Whisper's well-known inventions on silence or noise (only when that is ALL it heard)
 const HALLU = /^[\s.,!?♪…-]*(?:terima kasih(?: (?:telah|sudah|karena))? (?:menonton|menyaksikan)[^.!]*|thanks?(?: you)?(?: so much)? for watching[^.!]*|(?:sub(?:title)?s?|teks) (?:oleh|by)[^.!]*|amara\.org[^.!]*|ご視聴ありがとうございました|字幕[^。]*|sous-titr[^.!]*|untertitel[^.!]*|please subscribe[^.!]*|jangan lupa (?:like|subscribe)[^.!]*|(?:music|musik|applause|tepuk tangan)|\[[^\]]*\]|\([^)]*\))[\s.,!?♪…]*$/i;
 
+// Measured 2026-12-16: the same 2 s sentence took Whisper anything from 0.9 to 12 s (queueing). Two calls at once, a
+// third after 1.5 s without an answer, the first answer wins: median 2.6 → 1.6 s, worst of 48 calls 3.4 s.
+// Whisper costs ~47 neurons per audio minute, so this stays cheap. Meeting recordings (Resume) don't ask for it.
+async function fastest(f) {
+  let won = false;
+  const late = new Promise((ok, no) => setTimeout(() => (won ? no(new Error('late')) : f().then(ok, no)), 1500));
+  try {
+    return await Promise.any([f(), f(), late]);
+  } catch (e) {
+    throw (e && e.errors && e.errors[0]) || e;
+  } finally { won = true; }
+}
+
 async function stt(env, b) {
   const audio = String(b.audio || '');
   if (audio.length < 2000 || audio.length > 4.2e6) return { error: 'data' };
@@ -115,7 +129,8 @@ async function stt(env, b) {
   if (b.lang) inp.language = clip(b.lang, 8);
   if (b.prompt) inp.initial_prompt = clip(b.prompt, 300);
   let r;
-  try { r = await race(env.AI.run(WHISPER, inp), 30000); } catch (e) { return { error: why(e) }; }
+  const ask = () => env.AI.run(WHISPER, inp);
+  try { r = await race(b.fast ? fastest(ask) : ask(), 30000); } catch (e) { return { error: why(e) }; }
   const info = (r && r.transcription_info) || {};
   const segs = Array.isArray(r && r.segments) ? r.segments : null;
   let text = segs

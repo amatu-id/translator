@@ -144,11 +144,29 @@
     const d = await r.json();
     return { t: lines.map((l, i) => (l.trim() ? unent((d[0] || [])[i]) : '')).join('\n').trim(), src: ((d[1] || [])[0]) || sl };
   }
-  async function quick(text, sl, tl, signal) {
-    if (now() > gDown) {
-      try { return await gtx(text, sl, tl, signal); } catch (e) { if (e.name === 'AbortError') throw e; gDown = now() + 60e3; }
-    }
-    return gpa(text, sl, tl, signal);
+  // The first door can take 1.5 s just to refuse, so the second one is tried as soon as the first fails or after
+  // 350 ms without an answer. A door that keeps refusing is asked less and less often (1, 2, 4 … 32 minutes).
+  let gBad = 0;
+  function quick(text, sl, tl, signal) {
+    if (now() <= gDown) return gpa(text, sl, tl, signal);
+    return new Promise((ok, no) => {
+      let t = 0, left = 2, second = false;
+      const fail = (e) => { if (!--left) no(e); };
+      const alt = () => { if (second) return; second = true; clearTimeout(t); gpa(text, sl, tl, signal).then(ok, fail); };
+      t = setTimeout(alt, 350);
+      gtx(text, sl, tl, signal).then((r) => { clearTimeout(t); gBad = 0; ok(r); }, (e) => {
+        if (!(signal && signal.aborted)) gDown = now() + 60e3 * 2 ** Math.min(gBad++, 5);
+        fail(e); alt();
+      });
+    });
+  }
+  // open the connections while the user is still drawing breath, so the first sentence doesn't pay for them
+  let warmAt = 0;
+  function warm() {
+    if (now() - warmAt < 60e3) return;
+    warmAt = now();
+    quick('halo', 'id', 'en', tmo(6000)).catch(() => { });
+    if (aiOn()) fetch(EDGE + '/stt', { method: 'OPTIONS', signal: tmo(6000) }).catch(() => { });
   }
 
   // ---------- AI (Cloudflare Workers AI lewat edge function, perlu login portal) ----------
@@ -189,11 +207,12 @@
     paintStatus();
     save();
     const ses = cur;
+    const drafted = it.q ? Promise.resolve() : (async () => {
+      try { const r = await (o.qp || quick(it.x, L(it.sk).g, L(it.tk).g, tmo(6000))); it.q = it.y = r.t; } catch { }
+      paintLine(it);
+    })();
     const done = (async () => {
-      if (!it.q) {
-        try { const r = await quick(it.x, L(it.sk).g, L(it.tk).g); it.q = it.y = r.t; } catch { }
-        paintLine(it);
-      }
+      await drafted;
       const t = await refine(it);
       if (t) { it.y = t; it.ai = 1; }
       it.st = 0;
@@ -205,9 +224,10 @@
     if (o.say || (cfg.speak && o.by !== 'key')) {
       const gen = sayGen;
       sayQ = sayQ.then(async () => {
-        await Promise.race([done, sleep(3500)]);   // the natural version usually lands within ~1.5 s
+        // the natural version gets 1 s; if it is slower, Google's version is read and the text is replaced later
+        await Promise.race([done, Promise.all([drafted, sleep(1000)])]);
         // never talk over someone who already started speaking: wait for their pause (max 8 s; in Auto until the turn is over)
-        for (let k = 0; k < (mode === 'o' ? 350 : 40) && gen === sayGen && (phTalk || live.x || turn); k++) await sleep(200);
+        for (let k = 0; k < (mode === 'o' ? 1000 : 115) && gen === sayGen && (phTalk || live.x || turn); k++) await sleep(70);
         if (gen === sayGen && it.y && cur && cur.items.includes(it)) await speakLine(it, 'y');
       });
     }
@@ -529,7 +549,7 @@
     r.continuous = !(ANDROID || IOS);
     r.maxAlternatives = 1;
     eng = 'sr'; srUp = false;
-    let got = false, mute = 0, sawFinal = false;   // anything heard / sessions in a row that heard nothing
+    let got = false, mute = 0;   // anything heard / sessions in a row that heard nothing
     let sent = '', last = '', quietT = 0;
     const words = (t) => (t.trim() ? t.trim().split(/\s+/) : []);
     const rest = (all) => {   // the part of this session's text that isn't a line yet
@@ -562,7 +582,7 @@
       for (let i = 0; i < e.results.length; i++) {
         const res = e.results[i], t = ((res[0] && res[0].transcript) || '').trim();
         if (t) all += (all ? ' ' : '') + t;
-        if (res.isFinal) { fin = all; sawFinal = true; }
+        if (res.isFinal) fin = all;
       }
       last = all;
       if (fin) {
@@ -574,8 +594,8 @@
       liveSet(s, pending);
       clearTimeout(quietT);
       if (pending.length > 220) return commit(all);   // someone talking on and on without a pause
-      // Chrome sends its own finals; there the timer is only a backstop for a noisy room
-      quietT = setTimeout(() => { if (r === rec && !recHold) commit(last); }, sawFinal ? 4000 : 1200);
+      // 1 s without a new word ends the sentence; Chrome's own final often comes later than that
+      quietT = setTimeout(() => { if (r === rec && !recHold) commit(last); }, 1000);
     };
     r.onerror = (e) => {
       if (r !== rec) return;
@@ -611,9 +631,9 @@
   const Ear = (() => {
     const RATE = 16000, FR = 320;                                      // 20 ms frames
     const PRE = 15, START = 3, END_SIL = 32, MIN_VOICE = 12, MAX = 1100; // 300 ms pre-roll, 640 ms pause ends it, max 22 s
-    // Auto: a turn lasts until 2 s of quiet. Its pieces are handed over at every short pause (440 ms; 900 ms after less
-    // than 0.8 s of voice, too little to tell the language), so Whisper is done by the time the 2 s are over.
-    const SEG_SIL = 22, SEG_SHORT = 45, SOFT_AT = 300, SOFT_SIL = 12, SEG_MAX = 700, TURN_SIL = 100, TURN_MAX = 3000;
+    // Auto: a turn lasts until 1 s of quiet. Its pieces are handed over at every short pause (360 ms; 600 ms after less
+    // than 0.8 s of voice, too little to tell the language), so Whisper is already working during that second.
+    const SEG_SIL = 18, SEG_SHORT = 30, SOFT_AT = 300, SOFT_SIL = 12, SEG_MAX = 700, TURN_SIL = 50, TURN_MAX = 3000;
     let ctx = null, stream = null, src = null, node = null, sink = null, wl = null;
     let on = false, mute = false, busy = false, h = {}, lastFrame = 0, frames = 0;
     let carry = 0, sum = 0, cnt = 0, fb = new Float32Array(FR), fn = 0;
@@ -687,7 +707,7 @@
     }
     function finish(cut) {
       const n = utt.length, frames = utt.slice(0, n - Math.max(0, sil - 10)), v = voiced;
-      if (v < MIN_VOICE) quiet = before + n;   // a click or cough doesn't restart the 2 s
+      if (v < MIN_VOICE) quiet = before + n;   // a click or cough doesn't restart the 1 s
       utt = []; voiced = 0; sil = 0; hot = 0;
       talking = cut;   // a 22 s cut keeps listening to the same speaker
       if (!cut) h.state && h.state('idle');
@@ -852,9 +872,9 @@
   }
   function onUtter(s, pcm) {   // one language, chosen by the button
     pending++; phPaint(); paintStatus();
-    const audio = wav64(pcm);
+    const res = stt(wav64(pcm), L(s === 'a' ? cfg.a : cfg.b).w);   // starts now; only the lines wait for each other
     const job = async () => {
-      const r = await edge('stt', { audio, lang: L(s === 'a' ? cfg.a : cfg.b).w }, 45000);
+      const r = await res;
       if (r.error) return sttFail(r);
       if (r.text) heard(s, r.text, 'mic');
     };
@@ -862,12 +882,12 @@
   }
 
   // ---------- Auto: satu giliran bicara ----------
-  // A turn is everything said until 2 s of quiet. Each piece goes to Whisper at once (in parallel) and shows up as a
-  // running preview with its translation; the 2 s pause turns the preview into lines. People talking across each other
+  // A turn is everything said until 1 s of quiet. Each piece goes to Whisper at once (in parallel) and shows up as a
+  // running preview with its translation; the 1 s pause turns the preview into lines. People talking across each other
   // are sorted out then, by who spoke the most (runsOf).
   let turn = null, turns = [], tv = null, settling = false;
   function autoSeg(pcm, v, gap) {
-    if (!turn) { turn = { segs: [], a: cfg.a, b: cfg.b, ses: cur, shut: 0, tr: new Map(), was: {} }; turns.push(turn); }
+    if (!turn) { turn = { segs: [], a: cfg.a, b: cfg.b, ses: cur, shut: 0, tr: new Map(), pr: new Map(), was: {} }; turns.push(turn); }
     const t = turn, g = { audio: wav64(pcm), v, x: '', s: '', sure: false, ok: false };
     const prev = gap < 30 ? t.segs[t.segs.length - 1] : null;   // less than 0.6 s after the piece before
     t.segs.push(g);
@@ -883,7 +903,8 @@
     paintStatus(); settle();
   }
   async function stt(audio, lang) {   // a hiccup of the network or the AI must not lose a sentence
-    const body = lang ? { audio, lang } : { audio };
+    // fast: the Worker asks Whisper more than once and takes the first answer (one call takes 1-12 s for the same sentence)
+    const body = lang ? { audio, lang, fast: 1 } : { audio, fast: 1 };
     const r = await edge('stt', body, 15000);
     if (!r.error || /^(kuota|auth|data|besar)$/.test(r.error)) return r;
     log('stt ' + r.error);
@@ -898,11 +919,18 @@
       if (r.text) { g.x = r.text; g.s = s; }
     };
     // a word or two right after a sentence is the end of that sentence: alone it is too short to tell the language
+    const first = stt(g.audio);
     if (prev && g.v < 35) {
       await prev.job;
-      if (prev.sure) { await as(prev.s); log(`seg ${g.s} tail v${g.v} ${now() - t0}ms`); return; }
+      if (prev.sure) {
+        const r = await first, w = L(prev.s === 'a' ? t.a : t.b).w;
+        if (r.error) { sttFail(r); return; }
+        if (r.text && (r.lang === w || near(r.lang, w))) { g.x = r.text; g.s = prev.s; } else if (r.text) await as(prev.s);
+        log(`seg ${g.s} tail v${g.v} ${now() - t0}ms`);
+        return;
+      }
     }
-    const r = await stt(g.audio);
+    const r = await first;
     if (r.error) return sttFail(r);
     let text = r.text || '';
     if (!text) return;
@@ -984,7 +1012,9 @@
       const k = trKey(r), [S_, T] = r.s === 'a' ? [t.a, t.b] : [t.b, t.a];
       if (t.tr.has(k)) continue;
       t.tr.set(k, '');
-      quick(r.x, L(S_).g, L(T).g, tmo(6000)).then((o) => {
+      const pr = quick(r.x, L(S_).g, L(T).g, tmo(6000));
+      t.pr.set(k, pr);
+      pr.then((o) => {
         t.tr.set(k, o.t); t.was[r.s] = o.t;
         if (turns.includes(t)) paintTurns();
       }).catch(() => { });
@@ -1009,7 +1039,7 @@
         if (t.ses !== cur || !rs.length) continue;
         log(`turn ${rs.map((r) => r.s).join('')} ${t.segs.length}seg +${now() - t.shut}ms`);
         stillHere();
-        for (const r of rs) addLine({ s: r.s, sk: r.s === 'a' ? t.a : t.b, tk: r.s === 'a' ? t.b : t.a, x: r.x, q: t.tr.get(trKey(r)) || '', by: 'auto' });
+        for (const r of rs) addLine({ s: r.s, sk: r.s === 'a' ? t.a : t.b, tk: r.s === 'a' ? t.b : t.a, x: r.x, q: t.tr.get(trKey(r)) || '', qp: t.pr.get(trKey(r)), by: 'auto' });
       }
     } finally { settling = false; }
   }
@@ -1101,6 +1131,7 @@
     fixN = 0;
     Wake.on();
     log('mode ' + m);
+    warm();
     if (m === 'o') {
       if (!aiOn()) {
         mode = ''; Wake.off(); paintMics();
@@ -1155,7 +1186,7 @@
     let t = '';
     if (askMode) t = '';
     else if (saying) t = 'Membacakan terjemahan…';
-    else if (turn && !phTalk) t = 'Menunggu jeda 2 detik — lanjutkan bila belum selesai';
+    else if (turn && !phTalk) t = 'Menunggu jeda 1 detik — lanjutkan bila belum selesai';
     else if (pending && !phTalk) t = 'Menerjemahkan…';
     else if (mode === 'o') t = `Mendengarkan ${L(cfg.a).n} & ${L(cfg.b).n} — bicara saja`;
     else if (mode) t = `Mendengarkan ${L(mode === 'a' ? cfg.a : cfg.b).n}… ketuk lagi untuk berhenti`;
