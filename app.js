@@ -206,8 +206,8 @@
       const gen = sayGen;
       sayQ = sayQ.then(async () => {
         await Promise.race([done, sleep(3500)]);   // the natural version usually lands within ~1.5 s
-        // never talk over someone who already started speaking: wait for their pause (max 8 s)
-        for (let k = 0; k < 40 && gen === sayGen && (phTalk || live.x); k++) await sleep(200);
+        // never talk over someone who already started speaking: wait for their pause (max 8 s; in Auto until the turn is over)
+        for (let k = 0; k < (mode === 'o' ? 350 : 40) && gen === sayGen && (phTalk || live.x || turn); k++) await sleep(200);
         if (gen === sayGen && it.y && cur && cur.items.includes(it)) await speakLine(it, 'y');
       });
     }
@@ -242,11 +242,12 @@
       `<br>Bisa juga tekan tombol bahasa sesuai siapa yang bicara, atau ketik di kolom bawah.</p></div>`;
   }
   function render() {
-    live.el = null; ph = null;
+    live.el = null; ph = null; tv = null;
     const items = cur ? cur.items : [];
     let h = '', last = 0;
     for (const it of items) { if (it.at - last > 10 * 60e3) h += `<div class="tm">${when(it.at)}</div>`; last = it.at; h += lineHtml(it); }
     cw.innerHTML = h || emptyHtml();
+    paintTurns();
     scrollEnd(true);
   }
   function emptyOff() { const e = cw.querySelector('.empty'); if (e) e.remove(); }
@@ -259,7 +260,7 @@
       emptyOff();
       const i = cur.items.indexOf(it), prev = cur.items[i - 1];
       const html = (!prev || it.at - prev.at > 10 * 60e3 ? `<div class="tm">${when(it.at)}</div>` : '') + lineHtml(it);
-      const anchor = (live.el && live.el.parentNode && live.el) || (ph && ph.parentNode && ph) || null;
+      const anchor = (tv && tv.parentNode && tv) || (live.el && live.el.parentNode && live.el) || (ph && ph.parentNode && ph) || null;
       if (anchor) anchor.insertAdjacentHTML('beforebegin', html); else cw.insertAdjacentHTML('beforeend', html);
     }
     if (stick) scrollEnd(true);
@@ -610,11 +611,27 @@
   const Ear = (() => {
     const RATE = 16000, FR = 320;                                      // 20 ms frames
     const PRE = 15, START = 3, END_SIL = 32, MIN_VOICE = 12, MAX = 1100; // 300 ms pre-roll, 640 ms pause ends it, max 22 s
+    // Auto: a turn lasts until 2 s of quiet. Its pieces are handed over at every short pause (440 ms; 900 ms after less
+    // than 0.8 s of voice, too little to tell the language), so Whisper is done by the time the 2 s are over.
+    const SEG_SIL = 22, SEG_SHORT = 45, SOFT_AT = 300, SOFT_SIL = 12, SEG_MAX = 700, TURN_SIL = 100, TURN_MAX = 3000;
     let ctx = null, stream = null, src = null, node = null, sink = null, wl = null;
     let on = false, mute = false, busy = false, h = {}, lastFrame = 0, frames = 0;
     let carry = 0, sum = 0, cnt = 0, fb = new Float32Array(FR), fn = 0;
     let floor = -58, talking = false, pre = [], utt = [], voiced = 0, sil = 0, hot = 0, lvAt = 0;
-    function reset() { talking = false; pre = []; utt = []; voiced = 0; sil = 0; hot = 0; carry = 0; sum = 0; cnt = 0; fn = 0; }
+    let en = 0, seen = 0, low = 0, lowN = 0, lows = [];                  // noise floor: quietest moment of the last 2.4 s
+    let auto = false, open_ = false, quiet = 0, before = 0, gap = 999, len = 0, pk = -100;   // the turn (Auto)
+    function reset() { talking = false; pre = []; utt = []; voiced = 0; sil = 0; hot = 0; carry = 0; sum = 0; cnt = 0; fn = 0; open_ = false; quiet = 0; len = 0; pk = -100; }
+    function calib() { en = 0; seen = 0; low = 0; lowN = 0; lows = []; floor = -58; }
+    // The floor must keep following the room while someone "talks": frozen, a fan or the mic's own gain coming up
+    // after start counted as endless speech, and Auto only sent something after 22 s.
+    function noise(e) {
+      en = seen ? en + (e - en) * 0.3 : e;
+      const d = 10 * Math.log10(en + 1e-12);
+      low = lowN ? Math.min(low, d) : d;
+      if (++lowN >= 15) { lows.push(low); if (lows.length > 8) lows.shift(); lowN = 0; }
+      floor = Math.max(-75, Math.min(-30, Math.min(low, ...lows)));
+      seen++;
+    }
     function feed(x) {
       lastFrame = now();
       if (!frames++) log('ear first audio ' + (ctx && ctx.sampleRate) + 'Hz');
@@ -631,33 +648,62 @@
     function frame(f) {
       let e = 0;
       for (let i = 0; i < f.length; i++) e += f[i] * f[i];
-      const db = 10 * Math.log10(e / f.length + 1e-12);
-      if (!talking) floor = Math.max(-75, Math.min(-32, floor + (db - floor) * (db < floor ? 0.25 : 0.004)));
-      const loud = db > Math.max(floor + (talking ? 7 : 11), -56);
+      e /= f.length;
+      const db = 10 * Math.log10(e + 1e-12);
+      if (!seen && db < -85) return;   // a microphone delivers pure zeros while it starts
+      noise(e);
+      // within a turn, sound far below the speaker (murmur, a TV) is background: the dominant voice decides
+      const loud = db > Math.max(floor + (talking ? 7 : 11), open_ ? pk - 26 : -100, -56);
+      f.db = db; f.loud = loud;
       const t = now();
       if (t - lvAt > 50) { lvAt = t; h.level && h.level(Math.max(0, Math.min(1, (db - floor - 4) / 26))); }
+      quiet++; pk = Math.max(-100, pk - 0.05);
+      if (open_) len++;
       if (!talking) {
         pre.push(f);
         if (pre.length > PRE) pre.shift();
         hot = loud ? hot + 1 : Math.max(0, hot - 1);
-        if (hot >= START) { talking = true; utt = pre; pre = []; voiced = hot; sil = 0; h.state && h.state('talk'); }
+        if (hot >= START && seen > PRE) {
+          talking = true; utt = pre; pre = []; voiced = hot; sil = 0; before = quiet; gap = open_ ? quiet : 999; quiet = 0;
+          h.state && h.state('talk');
+        }
       } else {
         utt.push(f);
-        if (loud) { voiced++; sil = 0; } else sil++;
-        if (sil >= END_SIL) finish(false);
-        else if (utt.length >= MAX) finish(true);
+        if (loud) { voiced++; sil = 0; quiet = 0; pk = Math.max(pk, db); } else sil++;
+        if (!auto) {
+          if (sil >= END_SIL) finish(false);
+          else if (utt.length >= MAX) finish(true);
+        } else if (sil >= (voiced >= 40 ? SEG_SIL : SEG_SHORT) || (utt.length >= SOFT_AT && sil >= SOFT_SIL)) finish(false);
+        else if (utt.length >= SEG_MAX) split();
       }
+      if (open_ && ((!talking && quiet >= TURN_SIL) || len >= TURN_MAX)) endTurn();   // 60 s at most, for someone who never pauses
+    }
+    function emit(frames, v) {
+      const pcm = new Float32Array(frames.length * FR);
+      frames.forEach((fr, i) => pcm.set(fr, i * FR));
+      if (auto) open_ = true;
+      h.utter && h.utter(pcm, v, gap);
+      gap = 0;   // what a split leaves over goes on without a pause
     }
     function finish(cut) {
-      const frames = utt.slice(0, utt.length - Math.max(0, sil - 10)), ok = voiced >= MIN_VOICE;
+      const n = utt.length, frames = utt.slice(0, n - Math.max(0, sil - 10)), v = voiced;
+      if (v < MIN_VOICE) quiet = before + n;   // a click or cough doesn't restart the 2 s
       utt = []; voiced = 0; sil = 0; hot = 0;
       talking = cut;   // a 22 s cut keeps listening to the same speaker
       if (!cut) h.state && h.state('idle');
-      if (ok && frames.length) {
-        const pcm = new Float32Array(frames.length * FR);
-        frames.forEach((fr, i) => pcm.set(fr, i * FR));
-        h.utter && h.utter(pcm);
-      }
+      if (v >= MIN_VOICE && frames.length) emit(frames, v);
+    }
+    function split() {   // 14 s without any pause: cut at the quietest moment of the last 1.5 s, the rest goes on
+      let k = utt.length - 75;
+      for (let i = k; i < utt.length; i++) if (utt[i].db < utt[k].db) k = i;
+      const head = utt.slice(0, k + 1), count = (a) => a.filter((f) => f.loud).length;
+      utt = utt.slice(k + 1); voiced = count(utt);
+      emit(head, count(head));
+    }
+    function endTurn() { open_ = false; quiet = 0; len = 0; pk = -100; h.turn && h.turn(); }
+    function flushAll() {   // send what was said so far
+      if (talking && voiced >= MIN_VOICE) { sil = 0; finish(false); }
+      if (open_) endTurn();
     }
     const mk = () => new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
     // getUserMedia that can't hang us: a permission prompt nobody answers, or a late answer, never leaves the mic on
@@ -703,6 +749,7 @@
         sink = ctx.createGain();
         sink.gain.value = 0;
         src.connect(node); node.connect(sink); sink.connect(ctx.destination);
+        calib();
         lastFrame = now();
       } catch (e) {
         close();
@@ -728,9 +775,9 @@
           if (ctx.state !== 'running') { const p = ctx.resume(); if (p && p.catch) p.catch(() => { }); }
         } catch (e) { log('prime x ' + (e && e.name)); }
       },
-      async start(handlers) { h = handlers || {}; reset(); frames = 0; await open(true); on = true; mute = false; },
+      async start(handlers, turns) { h = handlers || {}; auto = !!turns; reset(); frames = 0; await open(true); on = true; mute = false; },
       stop(keep) {   // keep = send what the speaker said before the tap
-        if (keep && talking && voiced >= MIN_VOICE) { sil = 0; finish(false); }
+        if (keep) flushAll();
         on = false; reset(); close();
         if (ctx && ctx.state === 'running' && !IOS) ctx.suspend().catch(() => { });
       },
@@ -738,7 +785,7 @@
       // out of the earpiece (iOS keeps the record-and-play mode while a microphone is open)
       async hold(v) {
         if (!on) return;
-        if (v && talking && voiced >= MIN_VOICE) { sil = 0; finish(false); }   // send what was said so far
+        if (v) flushAll();
         mute = v; reset();
         if (!PHONE) return;
         if (v) { close(); return; }
@@ -780,13 +827,14 @@
     log('ear start ' + s);
     Ear.start({
       state: (st) => {
-        if (st === 'talk') { phTalk = true; phPaint(); }
-        else if (st === 'idle') { phTalk = false; phPaint(); }
+        if (st === 'talk') { phTalk = true; phPaint(); paintStatus(); }
+        else if (st === 'idle') { phTalk = false; phPaint(); paintStatus(); }
         else if (st === 'lost') { log('ear lost'); needTap(); }
       },
       level: (v) => { const b = micEl(mode); if (b) b.style.setProperty('--lv', v.toFixed(2)); if (ph) ph.style.setProperty('--lv', v.toFixed(2)); },
-      utter: (pcm) => onUtter(s, pcm),
-    }).catch((e) => {
+      utter: (pcm, v, gap) => (s === 'o' ? autoSeg(pcm, v, gap) : onUtter(s, pcm)),
+      turn: autoEnd,
+    }, s === 'o').catch((e) => {
       const n = (e && e.name) || 'Error';
       log('ear start x ' + n);
       if (mode !== s || eng !== 'ear') return;
@@ -795,47 +843,175 @@
       needTap();   // iPhone wants one more tap before it lets the page record
     });
   }
-  function onUtter(s, pcm) {
+  function sttFail(r) {
+    if (now() - sttWarn > 20e3) {
+      sttWarn = now();
+      toast(r.error === 'kuota' ? 'Kuota AI hari ini habis — pakai tombol bahasa (pukul 07.00 pulih)' : r.error === 'auth' ? 'Masuk ke Portal AMATU dulu untuk mode suara ini' : 'Suara tidak terkirim — periksa koneksi');
+    }
+    if (r.error === 'kuota' || r.error === 'auth') stopAll();
+  }
+  function onUtter(s, pcm) {   // one language, chosen by the button
     pending++; phPaint(); paintStatus();
-    const audio = wav64(pcm), fixed = s !== 'o';
+    const audio = wav64(pcm);
     const job = async () => {
-      const body = { audio };
-      if (fixed) body.lang = L(s === 'a' ? cfg.a : cfg.b).w;
-      const r = await edge('stt', body, 45000);
-      if (r.error) {
-        if (now() - sttWarn > 20e3) {
-          sttWarn = now();
-          toast(r.error === 'kuota' ? 'Kuota AI hari ini habis — pakai tombol bahasa (pukul 07.00 pulih)' : r.error === 'auth' ? 'Masuk ke Portal AMATU dulu untuk mode suara ini' : 'Suara tidak terkirim — periksa koneksi');
-        }
-        if (r.error === 'kuota' || r.error === 'auth') stopAll();
-        return;
-      }
-      let side = s, text = r.text || '';
-      if (!fixed && text) {
-        side = await pickSide(r.lang, text);
-        const want = L(side === 'a' ? cfg.a : cfg.b).w;
-        if (want && r.lang !== want && !near(r.lang, want)) {   // Whisper heard a third language: listen again as the chosen one
-          const r2 = await edge('stt', { audio, lang: want }, 45000);
-          if (r2.text) text = r2.text;
-        }
-      }
-      if (text) heard(side, text, fixed ? 'mic' : 'auto');
+      const r = await edge('stt', { audio, lang: L(s === 'a' ? cfg.a : cfg.b).w }, 45000);
+      if (r.error) return sttFail(r);
+      if (r.text) heard(s, r.text, 'mic');
     };
     earQ = earQ.then(job, job).catch(() => { }).then(() => { pending--; phPaint(); paintStatus(); });
   }
-  async function pickSide(wl, text) {
-    const A = L(cfg.a), B = L(cfg.b);
+
+  // ---------- Auto: satu giliran bicara ----------
+  // A turn is everything said until 2 s of quiet. Each piece goes to Whisper at once (in parallel) and shows up as a
+  // running preview with its translation; the 2 s pause turns the preview into lines. People talking across each other
+  // are sorted out then, by who spoke the most (runsOf).
+  let turn = null, turns = [], tv = null, settling = false;
+  function autoSeg(pcm, v, gap) {
+    if (!turn) { turn = { segs: [], a: cfg.a, b: cfg.b, ses: cur, shut: 0, tr: new Map(), was: {} }; turns.push(turn); }
+    const t = turn, g = { audio: wav64(pcm), v, x: '', s: '', sure: false, ok: false };
+    const prev = gap < 30 ? t.segs[t.segs.length - 1] : null;   // less than 0.6 s after the piece before
+    t.segs.push(g);
+    pending++; phPaint(); paintStatus();
+    g.job = hearSeg(t, g, prev).catch((e) => log('seg x ' + (e && e.name))).then(() => {
+      g.ok = true; pending--;
+      paintTurns(); phPaint(); paintStatus(); settle();
+    });
+  }
+  function autoEnd() {
+    if (!turn) return;
+    turn.shut = now(); turn = null;
+    paintStatus(); settle();
+  }
+  async function stt(audio, lang) {   // a hiccup of the network or the AI must not lose a sentence
+    const body = lang ? { audio, lang } : { audio };
+    const r = await edge('stt', body, 15000);
+    if (!r.error || /^(kuota|auth|data|besar)$/.test(r.error)) return r;
+    log('stt ' + r.error);
+    await sleep(r.error === 'cepat' ? 4000 : 400);
+    return edge('stt', body, 15000);
+  }
+  async function hearSeg(t, g, prev) {
+    const A = L(t.a), B = L(t.b), t0 = now();
+    const as = async (s) => {   // listen to it in the language of this side
+      const r = await stt(g.audio, L(s === 'a' ? t.a : t.b).w);
+      if (r.error) sttFail(r);
+      if (r.text) { g.x = r.text; g.s = s; }
+    };
+    // a word or two right after a sentence is the end of that sentence: alone it is too short to tell the language
+    if (prev && g.v < 35) {
+      await prev.job;
+      if (prev.sure) { await as(prev.s); log(`seg ${g.s} tail v${g.v} ${now() - t0}ms`); return; }
+    }
+    const r = await stt(g.audio);
+    if (r.error) return sttFail(r);
+    let text = r.text || '';
+    if (!text) return;
+    const p = r.p || 1, known = [A.w, B.w].some((w) => w && (w === r.lang || near(r.lang, w)));
+    g.s = await pickSide(known && p >= 0.5 ? r.lang : '', text, A, B, t);
+    if (!known) {   // Whisper heard a third language: listen again as the chosen one
+      const r2 = await stt(g.audio, L(g.s === 'a' ? t.a : t.b).w);
+      if (r2.text) text = r2.text;
+    }
+    g.sure = known && p >= (g.v >= 35 ? 0.6 : 0.85);
+    g.x = text;
+    // an uncertain scrap in the other language ("oke", "ya", two voices at once) follows the dominant speaker
+    const d = g.sure ? '' : mainSide(t);
+    if (d && d !== g.s) { g.x = ''; await as(d); if (!g.x) g.x = text; }
+    log(`seg ${g.s} ${r.lang} ${p} v${g.v} ${now() - t0}ms`);
+  }
+  async function pickSide(wl, text, A, B, t) {
     if (wl && wl === A.w) return 'a';
     if (wl && wl === B.w) return 'b';
     if (near(wl, A.w)) return 'a';
     if (near(wl, B.w)) return 'b';
     try {
-      const r = await quick(text, 'auto', A.g === 'en' ? 'id' : 'en');
-      if (base(r.src) === base(A.g)) return 'a';
-      if (base(r.src) === base(B.g)) return 'b';
+      const src = base((await quick(text, 'auto', A.g === 'en' ? 'id' : 'en')).src);
+      if (src === base(A.g) || near(src, A.w)) return 'a';
+      if (src === base(B.g) || near(src, B.w)) return 'b';
     } catch { }
+    const d = mainSide(t);
+    if (d) return d;
     const last = cur && cur.items[cur.items.length - 1];   // two people take turns
     return last ? (last.s === 'a' ? 'b' : 'a') : 'a';
+  }
+  function mainSide(t) {   // the side that spoke the most in this turn, by what was recognized for certain
+    let d = 0;
+    for (const g of t.segs) if (g.x && g.sure) d += g.s === 'a' ? g.v : -g.v;
+    return d > 0 ? 'a' : d < 0 ? 'b' : '';
+  }
+  // A turn as lines: neighbouring pieces in one language belong together. A short interruption (under 1.5 s) doesn't
+  // split the main speaker's sentence; it gets its own line after it.
+  function runsOf(t) {
+    const d = mainSide(t), rs = [];
+    const join = (r, q) => { r.g.push(...q.g); r.v += q.v; };
+    for (const g of t.segs) {
+      if (!g.x) continue;
+      const r = { s: g.s, v: g.v, g: [g] }, l = rs[rs.length - 1];
+      if (l && l.s === r.s) join(l, r); else rs.push(r);
+    }
+    for (let i = 1; i < rs.length - 1;) {
+      if (rs[i].s === d || rs[i].v >= 75) { i++; continue; }
+      join(rs[i - 1], rs.splice(i + 1, 1)[0]);
+      if (rs[i + 1]) join(rs[i], rs.splice(i + 1, 1)[0]);
+    }
+    return rs.map((r) => ({ s: r.s, x: r.g.reduce((x, g) => glue(x, g.x), '') }));
+  }
+  // Whisper ends every piece with a full stop; a piece that goes on with a connecting word continues the sentence
+  const GOES_ON = /^(ke|di|dari|dan|atau|tapi|tetapi|karena|yang|untuk|dengan|kalau|jika|supaya|agar|lalu|kemudian|sama|to|in|on|at|from|and|or|but|because|that|for|with|if|then|of)\b/i;
+  function glue(x, y) {
+    if (!x) return y[0].toLocaleUpperCase() + y.slice(1);
+    if (!GOES_ON.test(y)) return x + ' ' + y;
+    return x.replace(/[\s.…]+$/, '') + ' ' + y[0].toLowerCase() + y.slice(1);
+  }
+  const trKey = (r) => r.s + r.x;
+  function paintTurns() {
+    const rows = [];
+    for (const t of turns) if (t.ses === cur) for (const r of runsOf(t)) rows.push([t, r]);
+    if (!rows.length) { if (tv) tv.remove(); tv = null; return; }
+    const stick = nearBottom();
+    if (!tv || !tv.parentNode) {
+      tv = document.createElement('div');
+      tv.className = 'tv';
+      emptyOff();
+      if (ph && ph.parentNode) ph.before(tv); else cw.appendChild(tv);
+    }
+    tv.innerHTML = rows.map(([t, r]) => {
+      const q = t.tr.get(trKey(r)) || t.was[r.s] || '';   // the previous translation stays until the longer one is there
+      return `<div class="msg live ${r.s}"><div class="bub"><div class="src" dir="auto">${esc(r.x)}</div><div class="tr" dir="auto">${esc(q)}</div></div></div>`;
+    }).join('');
+    if (stick) scrollEnd(true);
+    for (const [t, r] of rows) {
+      const k = trKey(r), [S_, T] = r.s === 'a' ? [t.a, t.b] : [t.b, t.a];
+      if (t.tr.has(k)) continue;
+      t.tr.set(k, '');
+      quick(r.x, L(S_).g, L(T).g, tmo(6000)).then((o) => {
+        t.tr.set(k, o.t); t.was[r.s] = o.t;
+        if (turns.includes(t)) paintTurns();
+      }).catch(() => { });
+    }
+  }
+  async function settle() {   // finished turns become lines, in the order they were spoken
+    if (settling) return;
+    settling = true;
+    try {
+      while (turns.length && turns[0].shut && turns[0].segs.every((g) => g.ok)) {
+        const t = turns[0], d = mainSide(t);
+        // the dominant speaker may only be known now: the uncertain scraps that came before follow too
+        const odd = d ? t.segs.filter((g) => g.x && !g.sure && g.s !== d) : [];
+        if (odd.length) await Promise.all(odd.map(async (g) => {
+          const r = await stt(g.audio, L(d === 'a' ? t.a : t.b).w);
+          if (r.text) { g.x = r.text; g.s = d; }
+        }));
+        if (turns[0] !== t) continue;   // stopped meanwhile
+        const rs = runsOf(t);
+        turns.shift();
+        paintTurns();
+        if (t.ses !== cur || !rs.length) continue;
+        log(`turn ${rs.map((r) => r.s).join('')} ${t.segs.length}seg +${now() - t.shut}ms`);
+        stillHere();
+        for (const r of rs) addLine({ s: r.s, sk: r.s === 'a' ? t.a : t.b, tk: r.s === 'a' ? t.b : t.a, x: r.x, q: t.tr.get(trKey(r)) || '', by: 'auto' });
+      }
+    } finally { settling = false; }
   }
 
   async function micHold(v) {
@@ -948,6 +1124,7 @@
     if (rec) { const r = rec; rec = null; if (r._flush && keep) r._flush(); try { r.abort(); } catch { } }
     if (live.x && was && was !== 'o') heard(was, live.x, 'mic'); else liveDrop();
     if (e === 'ear') Ear.stop(keep);
+    if (keep) autoEnd(); else { turn = null; turns = []; paintTurns(); }
     Wake.off();
     phTalk = false; phPaint();
     const b = micEl(was); if (b) b.style.removeProperty('--lv');
@@ -978,6 +1155,7 @@
     let t = '';
     if (askMode) t = '';
     else if (saying) t = 'Membacakan terjemahan…';
+    else if (turn && !phTalk) t = 'Menunggu jeda 2 detik — lanjutkan bila belum selesai';
     else if (pending && !phTalk) t = 'Menerjemahkan…';
     else if (mode === 'o') t = `Mendengarkan ${L(cfg.a).n} & ${L(cfg.b).n} — bicara saja`;
     else if (mode) t = `Mendengarkan ${L(mode === 'a' ? cfg.a : cfg.b).n}… ketuk lagi untuk berhenti`;

@@ -3,6 +3,8 @@
 Terjemahan suara langsung ke semua bahasa — https://amatu-id.github.io/translator/ (aplikasi Portal AMATU).
 
 - **Live**: tombol bahasa (Web Speech, kata muncul saat bicara) atau **Auto** (perekam + Whisper, bahasa dikenali sendiri).
+  Auto: potongan ucapan langsung dikirim dan tampil sebagai pratinjau; jeda 2 detik menutup giliran bicara menjadi
+  kalimat lengkap. Bila dua orang bicara bersamaan, yang dominan menentukan arah terjemahan.
 - **Terjemahan**: Google untuk hasil instan, lalu AI (Gemma 4 / SEA-LION v4 di Cloudflare Workers AI) yang paham konteks
   percakapan mengganti dengan kalimat yang natural seperti penutur asli.
 - **Ketik** bila perlu, terjemahan bisa **dibacakan** (suara perangkat, atau suara Google bila perangkat tak punya).

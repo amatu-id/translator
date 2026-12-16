@@ -68,6 +68,8 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .msg.live .tr:empty { display: none; }
 .act { display: flex; gap: 0; margin-top: 2px; }
 .msg.live .act { display: none; }
+.tv { display: contents; }
+.tv .msg { animation: none; }
 .ab { width: 34px; height: 34px; border: 0; background: transparent; color: var(--faint); border-radius: 50%; display: grid; place-items: center; }
 .ab .i { width: 19px; height: 19px; }
 .ab:hover { background: var(--panel2); color: var(--ink); }
