@@ -255,29 +255,21 @@
       `<button class="ab" data-a="copy" title="Salin terjemahan">${ic('copy')}</button>` +
       `<button class="ab" data-a="more" title="Lainnya">${ic('more')}</button></div></div>`;
   }
-  function emptyHtml() {
-    const A = L(cfg.a), B = L(cfg.b);
-    return `<div class="empty"><div class="em">${ic('chat')}</div><h2>Terjemahan langsung</h2>` +
-      `<p>Tekan <b>Auto</b> lalu bicara — bahasa ${esc(A.n)} atau ${esc(B.n)} dikenali sendiri dan langsung diterjemahkan.` +
-      `<br>Bisa juga tekan tombol bahasa sesuai siapa yang bicara, atau ketik di kolom bawah.</p></div>`;
-  }
   function render() {
     live.el = null; ph = null; tv = null;
     const items = cur ? cur.items : [];
     let h = '', last = 0;
     for (const it of items) { if (it.at - last > 10 * 60e3) h += `<div class="tm">${when(it.at)}</div>`; last = it.at; h += lineHtml(it); }
-    cw.innerHTML = h || emptyHtml();
+    cw.innerHTML = h;
     paintTurns();
     scrollEnd(true);
   }
-  function emptyOff() { const e = cw.querySelector('.empty'); if (e) e.remove(); }
   function paintLine(it, add) {
     if (!cur || !cur.items.includes(it)) return;
     const el = cw.querySelector(`.msg[data-id="${it.id}"]`);
     const stick = add || nearBottom();
     if (el) el.outerHTML = lineHtml(it);
     else {
-      emptyOff();
       const i = cur.items.indexOf(it), prev = cur.items[i - 1];
       const html = (!prev || it.at - prev.at > 10 * 60e3 ? `<div class="tm">${when(it.at)}</div>` : '') + lineHtml(it);
       const anchor = (tv && tv.parentNode && tv) || (live.el && live.el.parentNode && live.el) || (ph && ph.parentNode && ph) || null;
@@ -298,7 +290,6 @@
       live.el = document.createElement('div');
       live.el.className = 'msg live ' + s;
       live.el.innerHTML = '<div class="bub"><div class="src" dir="auto"></div><div class="tr" dir="auto"></div></div>';
-      emptyOff();
       cw.appendChild(live.el);
     }
     live.x = x;
@@ -332,7 +323,7 @@
   function phPaint() {
     const kind = phTalk ? 'talk' : pending ? 'proc' : '';
     if (!kind) { if (ph) ph.remove(); ph = null; return; }
-    if (!ph || !ph.parentNode) { ph = document.createElement('div'); emptyOff(); cw.appendChild(ph); }
+    if (!ph || !ph.parentNode) { ph = document.createElement('div'); cw.appendChild(ph); }
     const cls = 'ph ' + (phSide === 'o' ? 'c' : phSide) + ' ' + kind;
     if (ph.className !== cls) {
       ph.className = cls;
@@ -726,8 +717,26 @@
       if (open_) endTurn();
     }
     const mk = () => new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    // iOS refuses the microphone (InvalidStateError) while the audio session is set to "playback", and that setting
+    // belongs to the browser process, not the page: the portal sets it for its silent background loop, and it survives
+    // the step from the portal to this page although audioSession.type reads "auto" here. Naming another type first
+    // makes the change real; "auto" afterwards lets iOS pick (record while the mic is open, loudspeaker otherwise).
+    function session(t) { try { if (navigator.audioSession) navigator.audioSession.type = t; } catch { } }
+    function freeSession() { session('play-and-record'); session('auto'); }
     // getUserMedia that can't hang us: a permission prompt nobody answers, or a late answer, never leaves the mic on
-    function gum(ms) {
+    async function gum(ms) {
+      freeSession();
+      try { return await gumOnce(ms); } catch (e) {
+        if (!e || !/^(InvalidStateError|AbortError|NotReadableError)$/.test(e.name)) throw e;
+        log('gum x ' + e.name + ' -> again');
+        session('play-and-record');
+        await sleep(250);
+        const s = await gumOnce(ms);
+        session('auto');
+        return s;
+      }
+    }
+    function gumOnce(ms) {
       return new Promise((ok, no) => {
         let late = false;
         const t = setTimeout(() => { late = true; no(Object.assign(new Error('mic timeout'), { name: 'TimeoutError' })); }, ms);
@@ -790,6 +799,7 @@
       get on() { return on; },
       // inside the tap itself: iOS only lets an audio context start from a user gesture, and not after an await
       prime() {
+        freeSession();
         try {
           if (!ctx || ctx.state === 'closed') { ctx = mk(); wl = null; }
           if (ctx.state !== 'running') { const p = ctx.resume(); if (p && p.catch) p.catch(() => { }); }
@@ -839,7 +849,7 @@
     return btoa(b);
   }
 
-  let earQ = Promise.resolve(), sttWarn = 0;
+  let earQ = Promise.resolve(), sttWarn = 0, startBad = 0;
   function earStart(s) {
     eng = 'ear';
     phSide = s;
@@ -854,13 +864,17 @@
       level: (v) => { const b = micEl(mode); if (b) b.style.setProperty('--lv', v.toFixed(2)); if (ph) ph.style.setProperty('--lv', v.toFixed(2)); },
       utter: (pcm, v, gap) => (s === 'o' ? autoSeg(pcm, v, gap) : onUtter(s, pcm)),
       turn: autoEnd,
-    }, s === 'o').catch((e) => {
+    }, s === 'o').then(() => { startBad = 0; }, (e) => {
       const n = (e && e.name) || 'Error';
       log('ear start x ' + n);
       if (mode !== s || eng !== 'ear') return;
       if (n === 'NotAllowedError' || n === 'SecurityError') { stopAll(); return toast('Izinkan akses mikrofon untuk situs ini'); }
       if (n === 'NotFoundError') { stopAll(); return toast('Mikrofon tidak ditemukan'); }
-      needTap();   // iPhone wants one more tap before it lets the page record
+      // iPhone may want one more tap before it lets the page record; when that fails as well, say why
+      if (++startBad < 2) return needTap();
+      stopAll();
+      toast(n === 'NotReadableError' || n === 'AbortError' ? 'Mikrofon sedang dipakai aplikasi lain — tutup dulu, lalu coba lagi'
+        : 'Mikrofon belum bisa dibuka — muat ulang halaman ini, lalu coba lagi');
     });
   }
   function sttFail(r) {
@@ -1000,7 +1014,6 @@
     if (!tv || !tv.parentNode) {
       tv = document.createElement('div');
       tv.className = 'tv';
-      emptyOff();
       if (ph && ph.parentNode) ph.before(tv); else cw.appendChild(tv);
     }
     tv.innerHTML = rows.map(([t, r]) => {
@@ -1089,7 +1102,6 @@
     askMode = was;
     const b = $('#resume');
     b.hidden = false;
-    b.querySelector('span').textContent = 'Ketuk untuk lanjut mendengarkan';
     log('tap asked ' + was);
     saveDbg();
     paintStatus();
@@ -1135,7 +1147,7 @@
     if (m === 'o') {
       if (!aiOn()) {
         mode = ''; Wake.off(); paintMics();
-        return toast(tok() ? 'Mode Auto sedang tidak tersedia — pakai tombol bahasa' : 'Mode Auto perlu masuk ke Portal AMATU');
+        return tok() ? toast('Mode Auto sedang tidak tersedia — pakai tombol bahasa') : askLogin();
       }
       earStart('o');
       return paintMics();
@@ -1148,6 +1160,11 @@
     if (l.w && aiOn()) { earStart(m); return paintMics(); }
     mode = ''; Wake.off(); paintMics();
     toast(`${l.n} belum bisa lewat suara di browser ini — silakan ketik`);
+  }
+  function askLogin() {   // Auto needs the portal account: a message that stays until it is answered
+    openSheet('<div class="cf"><h3>Masuk untuk memakai Auto</h3><p>Auto mengenali bahasa lewat akun Portal AMATU. Tanpa masuk, tombol bahasa dan ketik tetap bisa dipakai.</p>' +
+      '<div class="row"><button class="btn" data-close>Nanti</button><button class="btn pri" id="lgIn">Masuk Portal</button></div></div>', 'small');
+    $('#lgIn').onclick = () => { location.href = '/?next=' + encodeURIComponent(location.pathname); };
   }
   function stopAll(keep) {
     const was = mode, e = eng;
@@ -1186,18 +1203,16 @@
     let t = '';
     if (askMode) t = '';
     else if (saying) t = 'Membacakan terjemahan…';
-    else if (turn && !phTalk) t = 'Menunggu jeda 1 detik — lanjutkan bila belum selesai';
+    else if (turn && !phTalk) t = 'Menerjemahkan…';
     else if (pending && !phTalk) t = 'Menerjemahkan…';
-    else if (mode === 'o') t = `Mendengarkan ${L(cfg.a).n} & ${L(cfg.b).n} — bicara saja`;
-    else if (mode) t = `Mendengarkan ${L(mode === 'a' ? cfg.a : cfg.b).n}… ketuk lagi untuk berhenti`;
-    else if (!cur || !cur.items.length) t = 'Ketuk Auto atau tombol bahasa, lalu bicara';
+    else if (mode === 'o') t = 'Mendengarkan…';
+    else if (mode) t = `Mendengarkan ${L(mode === 'a' ? cfg.a : cfg.b).n}…`;
     $('#st').textContent = t;
   }
   function paintLangs() {
     $('#la span').textContent = L(cfg.a).n;
     $('#lb span').textContent = L(cfg.b).n;
     paintMics();
-    if (cur && !cur.items.length) render();
   }
   function paintSpk() {
     $('#bSpk').classList.toggle('off', !cfg.speak);
@@ -1212,7 +1227,7 @@
     t.textContent = m;
     t.classList.add('on');
     clearTimeout(toastT);
-    toastT = setTimeout(() => t.classList.remove('on'), 2800);
+    toastT = setTimeout(() => t.classList.remove('on'), Math.max(2800, m.length * 70));
   }
   async function copy(text) {
     try { await navigator.clipboard.writeText(text); }

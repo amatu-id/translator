@@ -9,7 +9,7 @@
 <meta name="theme-color" content="#f5f6fa" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0c0e14" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%233a5bff'/%3E%3Cstop offset='1' stop-color='%236a4dff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M14 18h22a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H26l-7 6v-6h-5a4 4 0 0 1-4-4V22a4 4 0 0 1 4-4z' fill='%23fff'/%3E%3Cpath d='M44 28h6a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4h-2v5l-6-5h-8a4 4 0 0 1-4-4v-2' fill='none' stroke='%23fff' stroke-width='3' stroke-linejoin='round' opacity='.75'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="app.css?v=4">
+<link rel="stylesheet" href="app.css?v=5">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -31,7 +31,6 @@
   <symbol id="i-chev" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></symbol>
-  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5.5h11a2 2 0 0 1 2 2V13a2 2 0 0 1-2 2H9.5L6 18v-3H4a2 2 0 0 1-2-2V7.5a2 2 0 0 1 2-2z"/><path d="M20 9.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-1v2.5L16 19h-4.5a2 2 0 0 1-1.6-.8"/></symbol>
 </svg>
 
 <div id="app">
@@ -66,11 +65,11 @@
 
     <footer class="dock" id="dock">
       <form id="typ" class="typ" autocomplete="off">
-        <textarea id="tx" rows="1" placeholder="Ketik untuk menerjemahkan…" enterkeyhint="send" aria-label="Teks yang mau diterjemahkan"></textarea>
+        <textarea id="tx" rows="1" placeholder="Ketik teks…" enterkeyhint="send" aria-label="Teks yang mau diterjemahkan"></textarea>
         <button type="button" class="tb" id="bSay" title="Terjemahkan lalu bacakan"><svg class="i"><use href="#i-vol"/></svg></button>
         <button type="submit" class="tb send" id="bSend" title="Terjemahkan"><svg class="i"><use href="#i-send"/></svg></button>
       </form>
-      <button type="button" class="resume" id="resume" hidden><svg class="i"><use href="#i-mic"/></svg><span>Ketuk untuk lanjut mendengarkan</span></button>
+      <button type="button" class="resume" id="resume" hidden><svg class="i"><use href="#i-mic"/></svg><span>Lanjutkan</span></button>
       <div class="mics">
         <button class="mic side a" id="ma"><span class="ring"></span><svg class="i"><use href="#i-mic"/></svg><span class="ml"></span></button>
         <button class="mic auto" id="mo" title="Auto: bahasa dikenali otomatis"><span class="ring"></span><svg class="i"><use href="#i-wave"/></svg><span class="ml">Auto</span></button>
@@ -86,6 +85,6 @@
 <div id="toast" class="toast" role="status"></div>
 
 <script src="langs.js?v=2"></script>
-<script src="app.js?v=7"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>
